@@ -24,6 +24,10 @@ class SessionInvalidError(Exception):
     """Instagram session 已失效，需要重新登入"""
 
 
+class LoginUnavailableError(Exception):
+    """這次登不進去，但不是帳號密碼錯誤（連線問題、IG 要求安全驗證等）"""
+
+
 def is_session_error(error: Exception) -> bool:
     """判斷例外是否代表 session 已失效"""
     if isinstance(error, instaloader.exceptions.LoginRequiredException):
@@ -87,7 +91,10 @@ class InstagramAuth:
         return self._needs_2fa
     
     def login(self, password: Optional[str] = None) -> bool:
-        """支援 2FA 的登入函式"""
+        """支援 2FA 的登入函式
+
+        帳號或密碼錯誤時回傳 False；其他原因登不進去時丟出 LoginUnavailableError。
+        """
         if self._is_logged_in:
             return True
             
@@ -141,12 +148,12 @@ class InstagramAuth:
         
         except instaloader.exceptions.ConnectionException as e:
             self.logger.error(f"網路連線問題: {e}")
-            return False
+            raise LoginUnavailableError(str(e)) from e
         
         except Exception as e:
             self.logger.error(f"登入失敗: {e}")
             self.logger.error(f"錯誤類型: {type(e).__name__}")
-            return False
+            raise LoginUnavailableError(str(e)) from e
     
     def _handle_2fa(self) -> bool:
         """處理雙重驗證"""

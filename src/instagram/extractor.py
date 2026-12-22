@@ -147,7 +147,8 @@ class InstagramExtractor:
         
         # 顯示處理結果
         final_count = self.db_manager.get_posts_count()
-        new_count = final_count - existing_count
+        # 用實際存下的筆數，不用總數相減：抓取期間使用者可能同時手動新增店家
+        new_count = count
         
         result = ExtractResult(
             success=True,

@@ -13,6 +13,8 @@ import asyncio
 import glob
 import logging
 import re
+import threading
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 import instaloader
 
@@ -21,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # 導入我們的模組
 from src.instagram.extractor import InstagramExtractor
-from src.instagram.auth import SessionInvalidError
+from src.instagram.auth import LoginUnavailableError, SessionInvalidError
 from src.models.models import PostData, ExtractResult, UserProfile
 from src.ai.analyzer import PostAnalyzer, CATEGORIES, FALLBACK_CATEGORY
 from config.settings import Config
@@ -32,6 +34,40 @@ logger = logging.getLogger(__name__)
 
 # 全域變數存儲提取器實例
 extractor_instances = {}
+
+# 會連 Instagram 的端點（登入、抓取、個人檔案）都寫成一般的 def：FastAPI 會丟到執行緒池跑，
+# 等 IG 回應時不會卡住其他請求。也因此同一件事可能同時被呼叫，要靠下面這些鎖避免重複。
+extractor_lock = threading.Lock()
+login_locks: dict[str, threading.Lock] = {}
+running_extracts: dict[str, Future] = {}
+running_extracts_lock = threading.Lock()
+
+
+def login_lock(username: str) -> threading.Lock:
+    """同一位使用者的登入排隊：第二個請求等第一個登入完，直接沿用結果，不會對 IG 連登兩次"""
+    return login_locks.setdefault(username, threading.Lock())
+
+
+def extract_once(username: str, extractor: InstagramExtractor) -> ExtractResult:
+    """抓取儲存貼文；同一位使用者已經有一次在跑時，等那一次的結果，不再另外打 IG"""
+    with running_extracts_lock:
+        future = running_extracts.get(username)
+        is_owner = future is None
+        if is_owner:
+            future = running_extracts[username] = Future()
+    if not is_owner:
+        logger.info(f"{username} 的抓取已在進行中，等待同一次的結果")
+        return future.result()
+    try:
+        result = extractor.extract_saved_posts()
+        future.set_result(result)
+        return result
+    except BaseException as e:
+        future.set_exception(e)
+        raise
+    finally:
+        with running_extracts_lock:
+            running_extracts.pop(username, None)
 
 # Pydantic 模型
 class LoginRequest(BaseModel):
@@ -155,19 +191,20 @@ def get_extractor(username: str, create: bool = False) -> InstagramExtractor:
         # 資料庫檔被移除後，記憶體裡的舊實例也要丟掉，否則下一次查詢又會把空檔建回來
         extractor_instances.pop(username, None)
         raise HTTPException(status_code=404, detail=f"找不到使用者 {username}，請先登入")
-    if username not in extractor_instances:
-        extractor = InstagramExtractor(
-            username=username,
-            database_file=Config.get_database_path(username),
-            logger=logger
-        )
-        # 建立當下就確保資料庫 schema 是最新的，不用等到 /login 才 migrate。
-        # migrate 失敗就不要快取這個實例：否則之後每個查詢都會撞到缺欄位，
-        # 而且要等到重啟才會再試一次。
-        if not extractor.init_database():
-            raise HTTPException(status_code=500, detail=f"{username} 的資料庫初始化失敗")
-        extractor_instances[username] = extractor
-    return extractor_instances[username]
+    with extractor_lock:
+        if username not in extractor_instances:
+            extractor = InstagramExtractor(
+                username=username,
+                database_file=Config.get_database_path(username),
+                logger=logger
+            )
+            # 建立當下就確保資料庫 schema 是最新的，不用等到 /login 才 migrate。
+            # migrate 失敗就不要快取這個實例：否則之後每個查詢都會撞到缺欄位，
+            # 而且要等到重啟才會再試一次。
+            if not extractor.init_database():
+                raise HTTPException(status_code=500, detail=f"{username} 的資料庫初始化失敗")
+            extractor_instances[username] = extractor
+        return extractor_instances[username]
 
 # API 路由
 
@@ -196,44 +233,46 @@ async def root():
     }
 
 @app.get("/session/{username}")
-async def check_session(username: str):
+def check_session(username: str):
     """檢查 server 端是否已有有效的 Instagram session（不需要密碼）"""
     if not user_database_exists(username):
         return {"success": False, "username": username}
     try:
         extractor = get_extractor(username)
-        if extractor.auth_manager.is_logged_in:
-            return {"success": True, "username": username}
+        with login_lock(username):
+            if extractor.auth_manager.is_logged_in:
+                return {"success": True, "username": username}
 
-        # 嘗試從磁碟載入已存 session
-        try:
-            session_file = extractor.auth_manager.session_file
-            extractor.auth_manager.loader.load_session_from_file(username, session_file)
-            extractor.auth_manager._is_logged_in = True
-            logger.info(f"Session 從磁碟載入成功: {username}")
-            return {"success": True, "username": username}
-        except Exception:
-            return {"success": False, "username": username}
+            # 嘗試從磁碟載入已存 session
+            try:
+                session_file = extractor.auth_manager.session_file
+                extractor.auth_manager.loader.load_session_from_file(username, session_file)
+                extractor.auth_manager._is_logged_in = True
+                logger.info(f"Session 從磁碟載入成功: {username}")
+                return {"success": True, "username": username}
+            except Exception:
+                return {"success": False, "username": username}
     except Exception as e:
         logger.error(f"Session 檢查失敗: {e}")
         return {"success": False, "username": username}
 
 @app.post("/verify-2fa/{username}")
-async def verify_2fa(username: str, request: TwoFactorRequest):
+def verify_2fa(username: str, request: TwoFactorRequest):
     """驗證 2FA 驗證碼"""
     try:
         extractor = get_extractor(username)
 
-        # 檢查是否需要 2FA 驗證（此時用戶應該已嘗試過登入）
-        if extractor.auth_manager.is_logged_in:
-            return {
-                "success": True,
-                "message": "用戶已登入，無需 2FA 驗證",
-                "username": username
-            }
+        with login_lock(username):
+            # 檢查是否需要 2FA 驗證（此時用戶應該已嘗試過登入）
+            if extractor.auth_manager.is_logged_in:
+                return {
+                    "success": True,
+                    "message": "用戶已登入，無需 2FA 驗證",
+                    "username": username
+                }
 
-        # 直接使用 2FA 驗證碼進行登入
-        success = extractor.auth_manager.verify_2fa(request.two_factor_code)
+            # 直接使用 2FA 驗證碼進行登入
+            success = extractor.auth_manager.verify_2fa(request.two_factor_code)
 
         if success:
             return {
@@ -251,8 +290,12 @@ async def verify_2fa(username: str, request: TwoFactorRequest):
         raise HTTPException(status_code=500, detail=f"2FA 驗證時發生錯誤: {str(e)}")
 
 @app.post("/login")
-async def login(request: LoginRequest):
-    """登入 Instagram（唯一會替新使用者建立資料庫的端點）"""
+def login(request: LoginRequest):
+    """登入 Instagram（唯一會替新使用者建立資料庫的端點）
+
+    失敗時用狀態碼區分原因，App 靠這個決定要不要清掉存在手機裡的密碼：
+    401 = 帳號或密碼錯誤；503 = IG 暫時無法登入（連線問題、要求安全驗證等），密碼不一定有錯。
+    """
     if not USERNAME_RE.match(request.username):
         raise HTTPException(status_code=400, detail="使用者名稱格式不正確")
     try:
@@ -263,7 +306,8 @@ async def login(request: LoginRequest):
             raise HTTPException(status_code=500, detail="資料庫初始化失敗")
 
         # 登入
-        success = extractor.login(request.password)
+        with login_lock(request.username):
+            success = extractor.login(request.password)
 
         if success:
             return {
@@ -272,7 +316,7 @@ async def login(request: LoginRequest):
                 "username": request.username
             }
         else:
-            raise HTTPException(status_code=401, detail="登入失敗")
+            raise HTTPException(status_code=401, detail="帳號或密碼錯誤")
 
     except instaloader.exceptions.TwoFactorAuthRequiredException:
         return {
@@ -282,12 +326,16 @@ async def login(request: LoginRequest):
             "username": request.username,
             "next_step": f"POST /verify-2fa/{request.username}"
         }
+    except HTTPException:
+        raise
+    except LoginUnavailableError as e:
+        raise HTTPException(status_code=503, detail=f"Instagram 暫時無法登入（{e}）")
     except Exception as e:
         logger.error(f"登入時發生錯誤: {e}")
         raise HTTPException(status_code=500, detail=f"登入時發生錯誤: {str(e)}")
 
 @app.get("/profile/{username}")
-async def get_profile(username: str) -> UserProfile:
+def get_profile(username: str) -> UserProfile:
     """獲取使用者個人檔案"""
     try:
         extractor = get_extractor(username)
@@ -324,7 +372,7 @@ async def extract_posts(username: str, background_tasks: BackgroundTasks):
         # 在背景執行提取
         def extract_task():
             try:
-                result = extractor.extract_saved_posts()
+                result = extract_once(username, extractor)
                 logger.info(f"提取完成: {result.to_dict()}")
             except Exception as e:
                 logger.error(f"背景提取失敗: {e}")
@@ -345,8 +393,8 @@ async def extract_posts(username: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=500, detail=f"啟動提取時發生錯誤: {str(e)}")
 
 @app.post("/extract-sync/{username}")
-async def extract_posts_sync(username: str) -> ExtractResult:
-    """提取儲存貼文（同步執行）"""
+def extract_posts_sync(username: str) -> ExtractResult:
+    """提取儲存貼文（等抓完才回應；已有一次在跑時共用那次的結果）"""
     try:
         extractor = get_extractor(username)
         
@@ -356,7 +404,7 @@ async def extract_posts_sync(username: str) -> ExtractResult:
         # 提取所有儲存的貼文（無數量限制）
         
         # 同步執行提取
-        result = extractor.extract_saved_posts()
+        result = extract_once(username, extractor)
 
         if result.needs_relogin:
             raise HTTPException(status_code=401, detail=result.error)
