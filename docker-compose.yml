@@ -3,7 +3,8 @@ services:
     build: .
     container_name: instagram-food-map-api
     ports:
-      - "8080:8080"
+      # 後端沒有登入機制，只讓本機連；外部走 cloudflared
+      - "127.0.0.1:8080:8080"
     volumes:
       # 持久化資料庫檔案
       - ./data:/app/data
