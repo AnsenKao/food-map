@@ -172,6 +172,12 @@
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .name.empty, .addr.empty { color: var(--muted); font-weight: 400; font-style: italic; }
   .addr { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+  /* 沒有店名時顯示的貼文開頭 */
+  .preview {
+    font-size: 14px; white-space: pre-line; overflow-wrap: anywhere; overflow: hidden;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  }
+  .preview.empty { color: var(--muted); }
   .meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: var(--muted); margin-top: 2px; }
   .chip { border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; white-space: nowrap; }
   .chip.cat { color: var(--text); background: var(--hover); }
@@ -208,6 +214,14 @@
     border-radius: 999px; background: var(--pin-badge); color: #fff; border: 1.5px solid #fff;
     font: 700 10px/13px -apple-system, BlinkMacSystemFont, sans-serif; text-align: center;
   }
+  /* 擠在一起的圖釘合併成一個數字，點一下放大 */
+  .pin-cluster {
+    --tint: var(--pin-red); width: 100%; height: 100%; border-radius: 50%; display: grid; place-items: center;
+    background: var(--tint); color: #fff; border: 2px solid #fff;
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--tint) 30%, transparent), 0 2px 5px rgba(0,0,0,.35);
+    font: 700 13px/1 -apple-system, BlinkMacSystemFont, sans-serif; font-variant-numeric: tabular-nums;
+  }
+  .pin-cluster.visited { --tint: var(--pin-blue); }
   .map-overlay { position: absolute; z-index: 1000; }
   .map-badge {
     top: 10px; right: 10px; font-size: 13px; padding: 4px 10px; border-radius: 999px;
@@ -373,6 +387,7 @@ const state = {
 
 // 與 app 一致的設定（food-map-app-v2 的 AppConfig / MapConfig）
 const MAP_DEFAULT = [22.6273, 120.3014];   // 高雄市
+const HOME_SIZE_M = 12000;                 // 沒有篩選時，地圖以高雄市為中心顯示這麼寬的範圍（公尺）
 const GRID = 0.0002;                       // MapConfig.pinMergeGridSize
 const CAT_ORDER = ['日式料理', '拉麵', '麵食', '中式・熱炒', '台式小吃',
   '港式・粵菜', '火鍋', '燒肉・居酒屋', '牛排・鐵板燒', '義式',
@@ -397,7 +412,48 @@ function hasCoord(p) {
   return !(Math.abs(lat - MAP_DEFAULT[0]) < 1e-6 && Math.abs(lng - MAP_DEFAULT[1]) < 1e-6);
 }
 
-const storeName = (p) => p.parsed_store || p.post_id;
+// ---- 純邏輯開始（tests/test_web_logic.py 會把這一段拿去 node 執行，這裡不要碰畫面）----
+const CLUSTER_RADIUS = 36;     // 畫面上相距這個像素數以內的圖釘合併成一個數字
+const CLUSTER_MAX_ZOOM = 16;   // 放大超過這一級就全部攤開
+
+// 貼文開頭幾行：略過空行，以及只有標籤或符號的行
+function captionPreview(p, lines = 2) {
+  return (p.content || '').split('\n').map((line) => line.trim())
+    .filter((line) => /[\p{L}\p{N}]/u.test(line.replace(/#\S+/g, '')))
+    .slice(0, lines).join('\n');
+}
+
+// 顯示用的名稱：沒有店名就用貼文的第一行，再沒有才用貼文代碼
+function storeName(p) {
+  if (p.parsed_store) return p.parsed_store;
+  const chars = [...captionPreview(p, 1)];
+  if (!chars.length) return p.post_id;
+  return chars.length > 20 ? chars.slice(0, 20).join('') + '…' : chars.join('');
+}
+
+// 沒有套用任何篩選，也就是一打開的樣子
+function isUnfiltered(s) {
+  return (s.tab === 'all' || s.tab === 'mapped') && !s.q && !s.cats.size && !s.visited && !s.source;
+}
+
+// 把擠在一起的圖釘合併，回傳「每根圖釘包含哪些 group」。
+// project 把座標換成目前縮放下的像素位置，跟地圖捲到哪裡無關，所以平移時分組不會變。
+// 選取中的那組永遠自己一根，資訊卡才對得到圖釘。
+function clusterGroups(groups, project, selId) {
+  const clusters = [];
+  for (const g of groups) {
+    const alone = g.posts.some((p) => p.post_id === selId);
+    const pt = project(g);
+    let near = null, best = CLUSTER_RADIUS;
+    for (const c of alone ? [] : clusters) {
+      const d = Math.hypot(c.pt.x - pt.x, c.pt.y - pt.y);
+      if (!c.alone && d < best) { near = c; best = d; }
+    }
+    if (near) near.groups.push(g); else clusters.push({ pt, alone, groups: [g] });
+  }
+  return clusters.map((c) => c.groups);
+}
+// ---- 純邏輯結束 ----
 
 // 來源：從 Google 地圖清單匯入的貼文，post_id 以 gmaps- 開頭，url 是 Google 地圖連結；
 // App（Siri）手動新增的以 manual- 開頭，url 是 Apple 地圖連結；其餘是 IG 儲存的貼文
@@ -557,6 +613,13 @@ function renderFilters() {
   ));
 }
 
+// 沒有店名的貼文，用內文開頭認出是哪一篇
+function previewNode(p) {
+  if (p.parsed_store) return null;
+  const text = captionPreview(p);
+  return el('div', { class: 'preview' + (text ? '' : ' empty') }, text || '這篇貼文沒有內文，請開啟原貼文查看');
+}
+
 function renderRow(p) {
   const deleted = !!p.deleted_at;
   const located = !deleted && hasCoord(p);
@@ -578,6 +641,7 @@ function renderRow(p) {
       onclick: located ? (e) => { if (!e.target.closest('a')) focusPost(p); } : null,
     },
     el('div', { class: 'name' + (p.parsed_store ? '' : ' empty') }, p.parsed_store || '（沒有店名）'),
+    previewNode(p),
     el('div', { class: 'addr' + (p.parsed_address ? '' : ' empty') }, p.parsed_address || '（沒有地址，不會出現在 app 地圖上）'),
     meta,
   );
@@ -640,6 +704,7 @@ function initMap() {
   }).addTo(map);
   mapUI.layer = L.layerGroup().addTo(map);
   map.on('click', onMapClick);
+  map.on('zoomend', drawPins);   // 合併的結果只跟縮放層級有關，平移不用重畫
   mapUI.map = map;
   addLocateControl(map);
 }
@@ -742,6 +807,50 @@ function pinIcon(group, selected) {
   return L.divIcon({ className: 'pin', html: dot, iconSize: [24, 24], iconAnchor: [12, 12] });
 }
 
+function clusterIcon(count, allVisited) {
+  const size = Math.round(28 + Math.min(16, Math.log2(count) * 3));
+  const dot = el('div', { class: 'pin-cluster' + (allVisited ? ' visited' : '') }, String(count));
+  return L.divIcon({ className: 'pin', html: dot, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+}
+
+function drawPins() {
+  const map = mapUI.map, zoom = map.getZoom();
+  mapUI.layer.clearLayers();
+  const clusters = zoom > CLUSTER_MAX_ZOOM
+    ? mapUI.groups.map((g) => [g])
+    : clusterGroups(mapUI.groups, (g) => map.project([g.lat, g.lng], zoom), state.selId);
+  for (const groups of clusters) {
+    mapUI.layer.addLayer(groups.length === 1 ? pinMarker(groups[0]) : clusterMarker(groups));
+  }
+}
+
+function pinMarker(g) {
+  const selected = g.posts.some((p) => p.post_id === state.selId);
+  const marker = L.marker([g.lat, g.lng], {
+    icon: pinIcon(g, selected),
+    title: g.posts.map(storeName).join('、'),
+    zIndexOffset: selected ? 1000 : 0,
+    riseOnHover: true,
+  });
+  marker.on('click', () => onPinClick(g));
+  return marker;
+}
+
+function clusterMarker(groups) {
+  const posts = groups.flatMap((g) => g.posts);
+  const mean = (key) => groups.reduce((sum, g) => sum + g[key], 0) / groups.length;
+  const marker = L.marker([mean('lat'), mean('lng')], {
+    icon: clusterIcon(posts.length, posts.every((p) => p.visited_at)),
+    title: posts.slice(0, 6).map(storeName).join('、') + (posts.length > 6 ? ` 等 ${posts.length} 家` : ''),
+    riseOnHover: true,
+  });
+  marker.on('click', () => {
+    if (state.adjust) return;
+    mapUI.map.fitBounds(L.latLngBounds(groups.map((g) => [g.lat, g.lng])), { padding: [60, 60], maxZoom: CLUSTER_MAX_ZOOM + 1 });
+  });
+  return marker;
+}
+
 function selectedGroup() {
   if (!state.selId) return null;
   return mapUI.groups.find((g) => g.posts.some((p) => p.post_id === state.selId)) || null;
@@ -759,23 +868,11 @@ function renderMap() {
   mapUI.groups = groupByGrid(pinned);
   if (state.selId && !selectedGroup()) state.selId = null;
 
-  mapUI.layer.clearLayers();
-  for (const g of mapUI.groups) {
-    const selected = g.posts.some((p) => p.post_id === state.selId);
-    const marker = L.marker([g.lat, g.lng], {
-      icon: pinIcon(g, selected),
-      title: g.posts.map(storeName).join('、'),
-      zIndexOffset: selected ? 1000 : 0,
-      riseOnHover: true,
-    });
-    marker.on('click', () => onPinClick(g));
-    mapUI.layer.addLayer(marker);
-  }
-
+  drawPins();
   renderCard();
   renderAdjustBar();
 
-  // 篩選條件變了才重新縮放到全部圖釘（打字時延後一點，避免一直跳）
+  // 篩選條件變了才重新調整視角（打字時延後一點，避免一直跳）
   const key = [state.user, state.tab, state.q, [...state.cats].sort().join(','), state.visited, state.source].join('\u0001');
   if (key !== mapUI.fitKey) {
     mapUI.fitKey = key;
@@ -789,6 +886,13 @@ function fitToPins() {
   if (!map || !map.getContainer().offsetWidth) return;   // 地圖隱藏中，等切到地圖時再縮放
   mapUI.needFit = false;
   if (!mapUI.groups.length) return;
+  // 沒有篩選時停在高雄：全部圖釘包含東京、大阪的店，縮到全看得見反而什麼都看不清楚。
+  // 高雄一家店都沒有的使用者照舊縮放到全部圖釘
+  const home = L.latLng(MAP_DEFAULT).toBounds(HOME_SIZE_M);
+  if (isUnfiltered(state) && mapUI.groups.some((g) => home.contains([g.lat, g.lng]))) {
+    map.fitBounds(home);
+    return;
+  }
   const bounds = L.latLngBounds(mapUI.groups.map((g) => [g.lat, g.lng]));
   map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16 });
 }
@@ -854,6 +958,7 @@ function renderCard() {
       el('button', { type: 'button', 'aria-label': '關閉', onclick: () => { state.selId = null; render(); } }, '×'),
     ),
     el('div', { class: 'name' + (p.parsed_store ? '' : ' empty') }, p.parsed_store || '（沒有店名）'),
+    previewNode(p) || '',   // replaceChildren 會把 null 印成文字
     el('div', { class: 'addr' }, p.parsed_address || ''),
     el('div', { class: 'meta' },
       p.parsed_category ? el('span', { class: 'chip cat' }, p.parsed_category) : null,
