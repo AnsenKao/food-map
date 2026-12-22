@@ -2,11 +2,53 @@
 資料庫操作模組
 處理所有與資料庫相關的操作
 """
+import difflib
+import math
+import re
 import sqlite3
 import logging
+import uuid
+from datetime import datetime, timezone
 from typing import Set, List, Optional
+from urllib.parse import quote
 import instaloader
 from ..models.models import PostData
+
+
+# ---------- 手動新增的重複判斷 ----------
+# 寧可多問：判定重複只會讓 app 再問一次要不要加入（帶 force 就能照加），不會擋掉。
+# 同一家店在 MapKit 與 Google 的座標常差幾十公尺，所以「很接近」抓 30 公尺。
+DUP_NEAR_ANY_NAME_M = 30      # 不論店名，這麼近就當可能重複
+DUP_NEAR_SIMILAR_NAME_M = 100  # 店名相似且在這個距離內
+
+
+def store_name_key(name: Optional[str]) -> str:
+    """店名比對用的正規化：去掉空白與常見標點、轉小寫（與 Google 地圖匯入腳本同規則）"""
+    return re.sub(r"[\s\-‧·・．.｜|()（）【】\[\],，。!！&]", "", (name or "").lower())
+
+
+def distance_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """兩點的球面距離（公尺）"""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2
+    return 2 * 6371000 * math.asin(math.sqrt(h))
+
+
+def match_reason(name: str, latitude: float, longitude: float, row: dict) -> Optional[str]:
+    """判斷新店跟現有這筆是不是可能重複；是的話回傳原因（same_name / nearby），否則 None"""
+    key, other = store_name_key(name), store_name_key(row.get("parsed_store"))
+    if key and key == other:
+        return "same_name"
+    if row.get("latitude") is None or row.get("longitude") is None:
+        return None
+    meters = distance_m(latitude, longitude, row["latitude"], row["longitude"])
+    if meters <= DUP_NEAR_ANY_NAME_M:
+        return "nearby"
+    if key and other and meters <= DUP_NEAR_SIMILAR_NAME_M:
+        contains = len(min(key, other, key=len)) >= 3 and (key in other or other in key)
+        if contains or difflib.SequenceMatcher(None, key, other).ratio() >= 0.75:
+            return "nearby"
+    return None
 
 
 class DatabaseManager:
@@ -549,8 +591,12 @@ class DatabaseManager:
                 "failed_posts": [{"post_id": "批次操作", "error": str(e)}]
             }
     
-    def get_parsed_posts(self, limit: Optional[int] = None, offset: int = 0) -> List[dict]:
-        """獲取已解析且地址不為空的貼文，返回 post_id, parsed_store, parsed_address, created_at"""
+    def get_parsed_posts(self, limit: Optional[int] = None, offset: int = 0,
+                         post_id: Optional[str] = None) -> List[dict]:
+        """獲取已解析且地址不為空的貼文，返回 post_id, parsed_store, parsed_address, created_at
+
+        帶 post_id 時只查那一筆。
+        """
         try:
             conn = sqlite3.connect(self.database_file)
             cursor = conn.cursor()
@@ -561,14 +607,15 @@ class DatabaseManager:
                 FROM posts
                 WHERE parsed_address IS NOT NULL AND parsed_address != ''
                   AND deleted_at IS NULL
+                  AND (? IS NULL OR post_id = ?)
                 ORDER BY created_at DESC, id DESC
             """
 
             if limit is not None:
                 query = f"{base_query} LIMIT ? OFFSET ?"
-                cursor.execute(query, (limit, offset))
+                cursor.execute(query, (post_id, post_id, limit, offset))
             else:
-                cursor.execute(base_query)
+                cursor.execute(base_query, (post_id, post_id))
 
             rows = cursor.fetchall()
             conn.close()
@@ -770,6 +817,69 @@ class DatabaseManager:
         except Exception as e:
             self.logger.error(f"更新 visited_at 失敗: {e}")
             return False
+
+    def find_duplicate_stores(self, name: str, latitude: float, longitude: float) -> List[dict]:
+        """找出可能跟這間店重複的現有資料（不含已軟刪除的），同名的優先、再依距離排序"""
+        conn = sqlite3.connect(self.database_file)
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute('''
+                SELECT post_id, parsed_store, parsed_address, parsed_category, latitude, longitude
+                FROM posts
+                WHERE deleted_at IS NULL
+                  AND ((parsed_store IS NOT NULL AND parsed_store != '')
+                       OR (latitude IS NOT NULL AND longitude IS NOT NULL))
+            ''').fetchall()
+        finally:
+            conn.close()
+
+        matches = []
+        for row in map(dict, rows):
+            reason = match_reason(name, latitude, longitude, row)
+            if reason is None:
+                continue
+            has_coords = row["latitude"] is not None and row["longitude"] is not None
+            row["distance_m"] = (
+                round(distance_m(latitude, longitude, row["latitude"], row["longitude"]))
+                if has_coords else None
+            )
+            row["reason"] = reason
+            matches.append(row)
+        # 同名的排最前面（App 會拿第一筆來問使用者），其餘依距離由近到遠
+        matches.sort(key=lambda r: (r["reason"] != "same_name", r["distance_m"] is None, r["distance_m"] or 0))
+        return matches
+
+    def insert_manual_post(self, name: str, address: str, latitude: float, longitude: float,
+                           category: str) -> str:
+        """寫入一筆手動新增的店家，回傳產生的 post_id。
+
+        店名與地址都直接填好，所以 /analyze（只挑店名空、地址 NULL 的）不會去動它；
+        post_id 不會跟 IG shortcode 撞到，IG 抓取也不會碰到它。
+        """
+        post_id = f"manual-{uuid.uuid4()}"
+        now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
+        url = f"https://maps.apple.com/?ll={latitude},{longitude}&q={quote(name)}"
+        content = f"手動新增\n{name}\n{address}"
+        conn = sqlite3.connect(self.database_file)
+        try:
+            conn.execute('''
+                INSERT INTO posts (post_id, author, post_date, post_type, url, content,
+                                   parsed_store, parsed_address, parsed_category, latitude, longitude)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (post_id, "手動新增", now, "manual", url, content,
+                  name, address, category, latitude, longitude))
+            conn.commit()
+        finally:
+            conn.close()
+        if self._processed_ids_cache is not None:
+            self._processed_ids_cache.add(post_id)
+        self.logger.info(f"已手動新增店家 {name}（{post_id}）")
+        return post_id
+
+    def get_parsed_post(self, post_id: str) -> Optional[dict]:
+        """以 /posts/parsed 的格式回傳單一筆（找不到回 None）"""
+        posts = self.get_parsed_posts(post_id=post_id)
+        return posts[0] if posts else None
 
     def clear_cache(self):
         """清除快取"""

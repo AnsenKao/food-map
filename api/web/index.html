@@ -321,6 +321,7 @@
         <option value="">來源：全部</option>
         <option value="ig">Instagram</option>
         <option value="gmaps">Google 地圖</option>
+        <option value="manual">手動新增</option>
       </select>
     </div>
     <div class="tabs" id="tabs"></div>
@@ -398,9 +399,16 @@ function hasCoord(p) {
 
 const storeName = (p) => p.parsed_store || p.post_id;
 
-// 來源：從 Google 地圖清單匯入的貼文，post_id 以 gmaps- 開頭，url 是 Google 地圖連結；其餘是 IG 儲存的貼文
+// 來源：從 Google 地圖清單匯入的貼文，post_id 以 gmaps- 開頭，url 是 Google 地圖連結；
+// App（Siri）手動新增的以 manual- 開頭，url 是 Apple 地圖連結；其餘是 IG 儲存的貼文
 const isGmaps = (p) => p.post_id.startsWith('gmaps-');
-const sourceLinkLabel = (p) => (isGmaps(p) ? 'Google 地圖' : 'IG 貼文');
+const isManual = (p) => p.post_id.startsWith('manual-');
+const sourceOf = (p) => (isGmaps(p) ? 'gmaps' : isManual(p) ? 'manual' : 'ig');
+// 手動新增的地圖連結依目前的座標與店名產生，在網頁上移過圖釘或改過店名後才不會指到舊位置
+const sourceUrl = (p) => (isManual(p) && hasCoord(p)
+  ? `https://maps.apple.com/?ll=${p.latitude},${p.longitude}&q=${encodeURIComponent(p.parsed_store || '')}`
+  : p.url);
+const sourceLinkLabel = (p) => ({ gmaps: 'Google 地圖', manual: 'Apple 地圖', ig: 'IG 貼文' })[sourceOf(p)];
 
 // 同地址的重複貼文。app 會依地址（字串完全相同）去重，只留清單裡最前面的那筆，
 // 也就是最新加入的；其餘的在 app 上看不到。這裡的順序與 /posts/parsed 一致。
@@ -496,7 +504,7 @@ function matches(p) {
 function matchesExceptCat(p) {
   if (state.visited === 'yes' && !p.visited_at) return false;
   if (state.visited === 'no' && p.visited_at) return false;
-  if (state.source && (state.source === 'gmaps') !== isGmaps(p)) return false;
+  if (state.source && state.source !== sourceOf(p)) return false;
   if (state.q) {
     const hay = [p.parsed_store, p.parsed_address, p.parsed_category, p.content, p.author].join('\n').toLowerCase();
     if (!hay.includes(state.q.toLowerCase())) return false;
@@ -560,9 +568,9 @@ function renderRow(p) {
     dup && dup.shown && state.tab === 'dup' ? el('span', { class: 'chip', title: `同地址共有 ${dup.count} 筆` }, 'app 顯示這筆') : null,
     !deleted && p.parsed_address && !hasCoord(p) ? el('span', { class: 'chip warn', title: 'app 下次同步時會重新定位，也可以手動放到地圖上' }, '未定位') : null,
     deleted ? el('span', { class: 'chip warn' }, `已刪除 ${fmtDate(p.deleted_at)}`) : null,
-    el('span', {}, isGmaps(p) ? p.author : `@${p.author}`),
+    el('span', {}, sourceOf(p) === 'ig' ? `@${p.author}` : p.author),
     el('span', {}, `加入 ${fmtDate(p.created_at)}`),
-    el('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer' }, sourceLinkLabel(p)),
+    el("a", { href: sourceUrl(p), target: "_blank", rel: "noopener noreferrer" }, sourceLinkLabel(p)),
   );
   const info = el('div', {
       class: 'info' + (located ? ' clickable' : ''),
@@ -854,7 +862,7 @@ function renderCard() {
     el('div', { class: 'links' },
       // Google 來源的 url 本身就是那家店的地圖頁，不用再給搜尋連結
       isGmaps(p) ? null : el('a', { href: googleMapsUrl(p), target: '_blank', rel: 'noopener noreferrer' }, '在 Google 地圖搜尋'),
-      p.url ? el('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer' }, isGmaps(p) ? '開啟 Google 地圖' : '開啟 IG 原貼文') : null,
+      sourceUrl(p) ? el("a", { href: sourceUrl(p), target: '_blank', rel: 'noopener noreferrer' }, { gmaps: '開啟 Google 地圖', manual: '開啟 Apple 地圖', ig: '開啟 IG 原貼文' }[sourceOf(p)]) : null,
     ),
     el('div', { class: 'actions' },
       el('button', { type: 'button', class: p.visited_at ? 'on' : '', 'aria-pressed': String(!!p.visited_at), onclick: () => toggleVisited(p) },
@@ -994,7 +1002,7 @@ function openEditor(p) {
   $('fAddress').value = p.parsed_address || '';
   $('fCategory').value = p.parsed_category || '';
   $('fCaption').textContent = p.content || '（沒有內文）';
-  $('fCaptionLabel').textContent = isGmaps(p) ? '匯入來源' : '原始貼文';
+  $('fCaptionLabel').textContent = sourceOf(p) === 'ig' ? '原始貼文' : '匯入來源';
   updateEditNote();
   $('editor').showModal();
 }

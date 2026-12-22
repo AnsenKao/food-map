@@ -8,6 +8,32 @@ from openai import AsyncOpenAI
 
 from config.settings import Config
 
+# 店家分類：貼文分析、手動新增都用這份清單，app 與管理網頁的分類也要一字不差
+CATEGORIES = [
+    "日式料理", "拉麵", "麵食", "中式・熱炒", "台式小吃", "港式・粵菜", "火鍋",
+    "燒肉・居酒屋", "牛排・鐵板燒", "義式", "漢堡・美式", "西式・餐酒館", "異國料理",
+    "早餐・早午餐", "咖啡・飲品", "甜點・冰品", "其他",
+]
+FALLBACK_CATEGORY = "其他"
+
+CATEGORY_GUIDE = """  - 日式料理：壽司、丼飯、天婦羅、定食、omakase、日式漢堡排、豬排（非拉麵、燒肉、居酒屋）
+  - 拉麵：日式拉麵、沾麵、烏龍麵、蕎麥麵
+  - 麵食：牛肉麵、拌麵、湯麵、鍋燒麵、刀削麵、米粉、米線、麵線等中台式麵店
+  - 中式・熱炒：熱炒、合菜、川菜、上海菜、湘菜、雲南菜、東北菜、乾鍋、酸菜魚
+  - 台式小吃：滷肉飯、便當、鹽酥雞、台式炸雞、小吃攤、夜市、湯圓、粽子
+  - 港式・粵菜：飲茶、茶餐廳、腸粉、小籠湯包、煲仔飯、燒臘、廣東料理
+  - 火鍋：麻辣鍋、涮涮鍋、壽喜燒、鍋物
+  - 燒肉・居酒屋：日式燒肉、韓式烤肉、台式燒烤、串燒、串炸、居酒屋、大眾酒場
+  - 牛排・鐵板燒：牛排館、鐵板燒
+  - 義式：義大利麵、披薩、燉飯
+  - 漢堡・美式：漢堡、熱狗堡、美式炸雞、美式BBQ、美式餐廳
+  - 西式・餐酒館：法式、德國、西班牙、歐陸、創意料理、餐酒館、飯店綜合 buffet
+  - 異國料理：韓式、泰式、越南、印度、星馬、中東、墨西哥等亞洲或其他地區料理
+  - 早餐・早午餐：蛋餅、豆漿燒餅、飯糰、三明治、早午餐
+  - 咖啡・飲品：咖啡廳、下午茶、貓咖、手搖飲、茶飲、果汁
+  - 甜點・冰品：甜點、蛋糕、泡芙、麵包、貝果、冰品、豆花
+  - 其他：僅限非餐飲（SPA、住宿、景點、賽車場、超市、零售）"""
+
 SYSTEM_PROMPT = """你是一個專門從 Instagram 美食貼文中提取結構化資訊的助手。
 
 <task>
@@ -38,26 +64,10 @@ SYSTEM_PROMPT = """你是一個專門從 Instagram 美食貼文中提取結構�
 
 <parsed_category>
   從以下類型中選一個最符合的（名稱需一字不差）：
-  日式料理、拉麵、麵食、中式・熱炒、台式小吃、港式・粵菜、火鍋、燒肉・居酒屋、牛排・鐵板燒、義式、漢堡・美式、西式・餐酒館、異國料理、早餐・早午餐、咖啡・飲品、甜點・冰品、其他
+  @@NAMES@@
 
   分類說明：
-  - 日式料理：壽司、丼飯、天婦羅、定食、omakase、日式漢堡排、豬排（非拉麵、燒肉、居酒屋）
-  - 拉麵：日式拉麵、沾麵、烏龍麵、蕎麥麵
-  - 麵食：牛肉麵、拌麵、湯麵、鍋燒麵、刀削麵、米粉、米線、麵線等中台式麵店
-  - 中式・熱炒：熱炒、合菜、川菜、上海菜、湘菜、雲南菜、東北菜、乾鍋、酸菜魚
-  - 台式小吃：滷肉飯、便當、鹽酥雞、台式炸雞、小吃攤、夜市、湯圓、粽子
-  - 港式・粵菜：飲茶、茶餐廳、腸粉、小籠湯包、煲仔飯、燒臘、廣東料理
-  - 火鍋：麻辣鍋、涮涮鍋、壽喜燒、鍋物
-  - 燒肉・居酒屋：日式燒肉、韓式烤肉、台式燒烤、串燒、串炸、居酒屋、大眾酒場
-  - 牛排・鐵板燒：牛排館、鐵板燒
-  - 義式：義大利麵、披薩、燉飯
-  - 漢堡・美式：漢堡、熱狗堡、美式炸雞、美式BBQ、美式餐廳
-  - 西式・餐酒館：法式、德國、西班牙、歐陸、創意料理、餐酒館、飯店綜合 buffet
-  - 異國料理：韓式、泰式、越南、印度、星馬、中東、墨西哥等亞洲或其他地區料理
-  - 早餐・早午餐：蛋餅、豆漿燒餅、飯糰、三明治、早午餐
-  - 咖啡・飲品：咖啡廳、下午茶、貓咖、手搖飲、茶飲、果汁
-  - 甜點・冰品：甜點、蛋糕、泡芙、麵包、貝果、冰品、豆花
-  - 其他：僅限非餐飲（SPA、住宿、景點、賽車場、超市、零售）
+@@GUIDE@@
 
   判斷原則：
   - 只要貼文介紹的是餐飲店，就必須選餐飲類，不可填「其他」
@@ -103,7 +113,29 @@ content: 信義區新開的咖啡廳好美！拿鐵很好喝，環境超舒適 �
 
 輸出：
 {"updates":[{"post_id":"DEF456","parsed_store":null,"parsed_address":null,"parsed_category":"咖啡・飲品"}]}
-</examples>"""
+</examples>""".replace("@@NAMES@@", "、".join(CATEGORIES)).replace("@@GUIDE@@", CATEGORY_GUIDE)
+
+
+CLASSIFY_PROMPT = """你是美食地圖的店家分類助手。使用者會給你一間店的店名與地址，請判斷它屬於哪一類。
+
+<categories>
+從以下類型中選一個最符合的（名稱需一字不差）：
+@@NAMES@@
+
+分類說明：
+@@GUIDE@@
+</categories>
+
+<rules>
+- 只有店名可以參考，請依店名中的品項、料理風格或你對這間店的認識判斷
+- 只要看得出是餐飲店，就必須選餐飲類，不可填「其他」
+- 真的無法從店名判斷時，選「其他」
+</rules>
+
+<output_format>
+僅輸出以下 JSON，不得有任何其他文字：
+{"parsed_category":"..."}
+</output_format>""".replace("@@NAMES@@", "、".join(CATEGORIES)).replace("@@GUIDE@@", CATEGORY_GUIDE)
 
 
 
@@ -169,3 +201,34 @@ class PostAnalyzer:
         except Exception as e:
             self.logger.error(f"LLM 分析失敗: {e}")
             return []
+
+
+    async def classify_store(self, name: str, address: Optional[str] = None) -> Optional[str]:
+        """替單一店家選一個分類；失敗或回傳不在清單裡的值時回 None，由呼叫端決定預設值"""
+        user_text = f"店名：{name}\n地址：{address or '（未提供）'}"
+        raw = ""
+        try:
+            # 給 Siri 流程用：只打一次、不重試，慢了就直接退回預設分類
+            response = await self.client.with_options(max_retries=0).chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": CLASSIFY_PROMPT},
+                    {"role": "user", "content": user_text},
+                ],
+                temperature=0,
+                response_format={"type": "json_object"},
+                extra_body=self.extra_body,
+                timeout=15,
+            )
+            raw = response.choices[0].message.content or ""
+            category = (json.loads(raw).get("parsed_category") or "").strip()
+            if category in CATEGORIES:
+                return category
+            self.logger.warning(f"LLM 回傳的分類不在清單內: {category!r}（{name}）")
+            return None
+        except json.JSONDecodeError as e:
+            self.logger.error(f"分類回應 JSON 解析失敗: {e}\n原始回應: {raw[:300]}")
+            return None
+        except Exception as e:
+            self.logger.error(f"LLM 分類失敗: {e}")
+            return None

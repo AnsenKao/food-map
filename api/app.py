@@ -7,8 +7,9 @@ import os
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
+import asyncio
 import glob
 import logging
 import re
@@ -22,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.instagram.extractor import InstagramExtractor
 from src.instagram.auth import SessionInvalidError
 from src.models.models import PostData, ExtractResult, UserProfile
-from src.ai.analyzer import PostAnalyzer
+from src.ai.analyzer import PostAnalyzer, CATEGORIES, FALLBACK_CATEGORY
 from config.settings import Config
 
 # 設定日誌
@@ -70,6 +71,33 @@ class RestorePostRequest(BaseModel):
 class VisitRequest(BaseModel):
     post_id: str
     visited_at: Optional[str] = None  # ISO8601，None 時由 server 產生
+
+class ManualPostRequest(BaseModel):
+    """手動新增店家（App 用 Siri／MapKit 查到並跟使用者確認過的地點）"""
+    parsed_store: str = Field(min_length=1, max_length=200)
+    parsed_address: str = Field(min_length=1, max_length=500)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    parsed_category: Optional[str] = None  # 沒帶就由後端用 LLM 從 CATEGORIES 選一個
+    force: bool = False  # 使用者看過重複提示後仍要加入
+
+    @field_validator("parsed_store", "parsed_address")
+    @classmethod
+    def _strip_required(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("不可為空白")
+        return v
+
+    @field_validator("parsed_category")
+    @classmethod
+    def _check_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        v = v.strip()
+        if v not in CATEGORIES:
+            raise ValueError(f"分類必須是以下其中之一：{'、'.join(CATEGORIES)}")
+        return v
 
 # 應用程式生命週期管理
 @asynccontextmanager
@@ -162,6 +190,7 @@ async def root():
             "parsed_posts": "GET /posts/parsed/{username}",
             "manage_posts": "GET /posts/manage/{username} (含未解析與已刪除)",
             "restore_post": "POST /posts/restore/{username}",
+            "manual_post": "POST /posts/manual/{username} (手動新增店家)",
             "web": "GET /web (管理網頁)"
         }
     }
@@ -600,6 +629,61 @@ async def restore_post(username: str, request: RestorePostRequest):
     except Exception as e:
         logger.error(f"還原貼文時發生錯誤: {e}")
         raise HTTPException(status_code=500, detail=f"還原貼文時發生錯誤: {str(e)}")
+
+@app.post("/posts/manual/{username}", status_code=201)
+async def create_manual_post(username: str, request: ManualPostRequest):
+    """手動新增一間店（App 透過 Siri 加入、使用者已確認位置）。
+
+    - 有可能重複的店（同名，或座標很接近）且沒帶 force 時回 409，detail 附上那些店，
+      讓 App 問使用者要不要還是加入；確認後帶 force=true 再送一次。
+    - 沒帶分類時由 LLM 從 17 個分類選一個；LLM 失敗就用「其他」，不讓新增失敗。
+    - 成功回傳 201 與該筆資料（格式同 /posts/parsed 的一筆）。
+    """
+    extractor = get_extractor(username)
+    db = extractor.db_manager
+    # 同一位使用者的手動新增排隊處理：中間要等 LLM，App 逾時重送同一間店時，
+    # 第二個請求要等第一個寫完再做重複檢查，才會拿到 409 而不是多寫一筆
+    lock = manual_post_locks.setdefault(username, asyncio.Lock())
+    async with lock:
+        return await _create_manual_post(db, request)
+
+
+manual_post_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _create_manual_post(db, request: ManualPostRequest):
+    try:
+        if not request.force:
+            duplicates = db.find_duplicate_stores(request.parsed_store, request.latitude, request.longitude)
+            if duplicates:
+                return JSONResponse(status_code=409, content={"detail": {
+                    "message": "已經有可能重複的店，確認仍要加入請帶 force=true",
+                    "duplicates": duplicates[:5],
+                }})
+
+        category = request.parsed_category
+        category_source = "request"
+        if category is None:
+            if Config.OPENROUTER_API_KEY:
+                category = await PostAnalyzer(logger=logger).classify_store(
+                    request.parsed_store, request.parsed_address)
+            category_source = "llm" if category else "fallback"
+            category = category or FALLBACK_CATEGORY
+
+        post_id = db.insert_manual_post(
+            name=request.parsed_store,
+            address=request.parsed_address,
+            latitude=request.latitude,
+            longitude=request.longitude,
+            category=category,
+        )
+        post = db.get_parsed_post(post_id)
+        return {"success": True, "category_source": category_source, "post": post}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"手動新增店家時發生錯誤: {e}")
+        raise HTTPException(status_code=500, detail=f"手動新增店家時發生錯誤: {str(e)}")
 
 @app.get("/posts/manage/{username}")
 async def get_manage_posts(username: str, post_id: Optional[str] = None):
